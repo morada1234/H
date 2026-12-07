@@ -34,7 +34,11 @@ def telegram(text, video=None):
         print("Telegram failed:", type(e).__name__)
 
 def qf_headers():
-    cid = os.environ["QF_CLIENT_ID"]
+    global QF
+    cid = env("QF_CLIENT_ID")
+    if not (cid and env("QF_CLIENT_SECRET")):
+        QF = "https://api.quran.com/api/v4"  # public API, no keys needed
+        return {}
     r = requests.post("https://oauth2.quran.foundation/oauth2/token", auth=(cid, os.environ["QF_CLIENT_SECRET"]),
                       data={"grant_type": "client_credentials", "scope": "content"}, timeout=60)
     r.raise_for_status()
