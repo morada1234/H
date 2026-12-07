@@ -1,6 +1,7 @@
 # Exchanges the one-time code for a refresh token and sends it privately to Telegram
-import os, re, requests
-code = os.environ["YT_AUTH_CODE"].strip()
+import json, os, re, requests
+# read from the event file so the pasted URL is never printed in the public log
+code = json.load(open(os.environ["GITHUB_EVENT_PATH"]))["inputs"]["url"].strip()
 m = re.search(r"code=([^&\s]+)", code)
 code = requests.utils.unquote(m.group(1) if m else code)
 r = requests.post("https://oauth2.googleapis.com/token", timeout=60, data={"code": code, "client_id": os.environ["YT_CLIENT_ID"],
