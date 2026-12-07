@@ -1,0 +1,273 @@
+import json, math, os, random, re, subprocess, sys, traceback
+from pathlib import Path
+import requests
+from PIL import Image, ImageDraw, ImageFont, features
+from fontTools.ttLib import TTFont
+from planner import chunks
+
+env = lambda k, d="": os.getenv(k) or d
+W, H, FPS, CLIP, FADE = 1080, 1920, 30, 8, 1
+OUT, FONT = Path("out"), env("FONT_PATH", "fonts/AmiriQuran-Regular.ttf")
+QF = "https://apis.quran.foundation/content/api/v4"
+LONG = [67,36,55,56,32,44,50,75,76,78,19,20,31,35,51,52,53,54,57,68,69,70,71,72,73,74,18,25,12,14]
+class TimingError(RuntimeError): pass
+BLOCKED = {"woman","women","girl","man","men","people","person","bikini","model","beach","swim","dance","couple","child","portrait","yoga","body"}
+
+def get(url, **kw):
+    r = requests.get(url, timeout=120, **kw); r.raise_for_status(); return r
+
+def ff(*args):
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", *map(str, args)], check=True)
+
+def telegram(text, video=None):
+    token, chat = env("TELEGRAM_BOT_TOKEN"), env("TELEGRAM_CHAT_ID")
+    if not (token and chat): return
+    try:
+        base = f"https://api.telegram.org/bot{token}/"
+        if video:
+            with open(video, "rb") as f:
+                r = requests.post(base+"sendVideo", data={"chat_id": chat, "caption": text}, files={"video": f}, timeout=300)
+        else:
+            r = requests.post(base+"sendMessage", data={"chat_id": chat, "text": text}, timeout=60)
+        r.raise_for_status()
+    except Exception as e:
+        print("Telegram failed:", type(e).__name__)
+
+def qf_headers():
+    cid = os.environ["QF_CLIENT_ID"]
+    r = requests.post("https://oauth2.quran.foundation/oauth2/token", auth=(cid, os.environ["QF_CLIENT_SECRET"]),
+                      data={"grant_type": "client_credentials", "scope": "content"}, timeout=60)
+    r.raise_for_status()
+    return {"x-auth-token": r.json()["access_token"], "x-client-id": cid}
+
+def fetch(p, h):
+    ch, a, b = p["chapter"], p["from"], p["to"]
+    keys = [f"{ch}:{n}" for n in range(a, b+1)]
+    verses, page = {}, 1
+    while page:
+        j = get(f"{QF}/verses/by_chapter/{ch}", headers=h, params={"words": "true", "word_fields": "text_uthmani", "per_page": 50, "page": page}).json()
+        for v in j["verses"]:
+            verses[v["verse_key"]] = [w["text_uthmani"] for w in v["words"] if w["char_type_name"] == "word"]
+        page = j["pagination"]["next_page"]
+    audio = get(f"{QF}/chapter_recitations/{env('RECITER_ID','7')}/{ch}", headers=h, params={"segments": "true"}).json()["audio_file"]
+    times = {t["verse_key"]: t for t in audio["timestamps"]}
+    name = get(f"{QF}/chapters/{ch}", headers=h).json()["chapter"]["name_arabic"]
+    return name, {k: verses[k] for k in keys}, {k: times[k] for k in keys}, audio["audio_url"]
+
+def timeline(verses, times, start, size=6):
+    """List of (start_ms, words, active_index, verse_key)."""
+    events = []
+    for key, words in verses.items():
+        seg = {}
+        for s in times[key].get("segments", []):
+            if len(s) == 3: seg.setdefault(s[0], s[1])
+        missing = [i for i in range(1, len(words)+1) if i not in seg]
+        if missing: raise TimingError(f"No word timing for {key}: {missing}")
+        for i in range(len(words)):
+            first = i - i % size
+            events.append((max(0, seg[i+1]-start), words[first:first+size], i-first, key))
+    events[0] = (0, *events[0][1:])
+    return events
+
+def check_font(texts):
+    cmap = TTFont(FONT).getBestCmap()
+    bad = {hex(ord(c)) for t in texts for c in t if not c.isspace() and ord(c) not in cmap}
+    if bad: raise RuntimeError(f"Font is missing characters: {bad}")
+
+def frame(path, surah, words, active, key):
+    if not features.check("raqm"): raise RuntimeError("Pillow has no Arabic shaping (raqm)")
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 70))
+    d = ImageDraw.Draw(img)
+    big, small = ImageFont.truetype(FONT, 82), ImageFont.truetype(FONT, 46)
+    ar = dict(direction="rtl", language="ar")
+    gap, lines, line = 28, [], []
+    width = lambda ws: sum(d.textlength(w, font=big, **ar) for w in ws) + gap*(len(ws)-1)
+    for i, w in enumerate(words):
+        if line and width([words[x] for x in line]+[w]) > W-160:
+            lines.append(line); line = []
+        line.append(i)
+    lines.append(line)
+    y = H//2 - len(lines)*95  # centered block
+    for line in lines:
+        x = (W + width([words[i] for i in line]))/2
+        for i in line:
+            d.text((x, y+110), words[i], font=big, anchor="rs", fill="#FFD66B" if i == active else "white",
+                   stroke_width=3, stroke_fill=(0, 0, 0, 210), **ar)
+            x -= d.textlength(words[i], font=big, **ar) + gap
+        y += 190
+    num = key.split(":")[1].translate(str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩"))
+    d.text((W/2, H*0.16), f"سورة {surah}", font=small, anchor="ms", fill="white", **ar)
+    d.text((W/2, H*0.80), f"الآية {num}", font=small, anchor="ms", fill="white", **ar)
+    img.save(path)
+
+def render(surah, events, clips, audio, duration):
+    OUT.mkdir(exist_ok=True)
+    listing = []
+    for n, (start, words, active, key) in enumerate(events):
+        end = events[n+1][0] if n+1 < len(events) else duration*1000
+        frame(OUT/f"t{n}.png", surah, words, active, key)
+        listing += [f"file 't{n}.png'", f"duration {max(end-start, 40)/1000:.3f}"]
+    listing.append(f"file 't{len(events)-1}.png'")
+    (OUT/"text.txt").write_text("\n".join(listing))
+    loop = background_loop(clips)
+    final = OUT/"video.mp4"
+    graph = "[1:v]fps=30,format=rgba[txt];[0:v][txt]overlay=0:0:eof_action=repeat,format=yuv420p[out]"
+    ff("-stream_loop", "-1", "-i", loop, "-f", "concat", "-safe", "0", "-i", OUT/"text.txt", "-i", audio,
+       "-filter_complex", graph, "-map", "[out]", "-map", "2:a", "-t", f"{duration:.3f}", "-c:v", "libx264",
+       "-preset", "veryfast", "-crf", "23", "-maxrate", "4M", "-bufsize", "8M", "-c:a", "aac", "-b:a", "160k",
+       "-movflags", "+faststart", final)
+    return final
+
+def background_loop(clips):
+    """Crossfaded background whose end flows back into its start."""
+    seq = list(clips) + [clips[0]]
+    inputs, graph = [], []
+    for i, c in enumerate(seq):
+        inputs += ["-stream_loop", "-1", "-t", CLIP, "-i", c]
+        graph.append(f"[{i}:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps={FPS},setsar=1,format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[v{i}]")
+    last = "v0"
+    for i in range(1, len(seq)):
+        graph.append(f"[{last}][v{i}]xfade=transition=fade:duration={FADE}:offset={i*(CLIP-FADE)}[x{i}]"); last = f"x{i}"
+    end = len(clips)*(CLIP-FADE) + FADE
+    graph.append(f"[{last}]trim={FADE}:{end},setpts=PTS-STARTPTS[out]")
+    path = OUT/"loop.mp4"
+    ff(*inputs, "-filter_complex", ";".join(graph), "-map", "[out]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", path)
+    return path
+
+def pixabay(**params):
+    return get("https://pixabay.com/api/videos/", params={"key": os.environ["PIXABAY_API_KEY"], **params}).json()["hits"]
+
+def backgrounds():
+    ids = [i.strip() for i in env("BG_IDS").split(",") if i.strip()]
+    if not ids: raise RuntimeError("Set the BG_IDS variable with reviewed Pixabay video IDs")
+    OUT.mkdir(exist_ok=True)
+    files = []
+    for i in random.sample(ids, min(len(ids), 8)):
+        v = pixabay(id=i)[0]["videos"]
+        path = OUT/f"bg{i}.mp4"
+        path.write_bytes(get((v.get("large") or {}).get("url") or v["medium"]["url"]).content)
+        files.append(path)
+    return files
+
+def candidates():
+    hits = pixabay(q=random.choice(["mountains","clouds","forest","waterfall","stars sky","desert dunes"]), category="nature", safesearch="true", per_page=40)
+    ok = [h for h in hits if not BLOCKED & set(re.findall(r"\w+", h["tags"].lower()))][:12]
+    telegram("Watch each clip fully, then add approved IDs to BG_IDS:\n\n" + "\n".join(f"{h['id']}: {h['pageURL']}" for h in ok))
+
+def hashtags(surah):
+    tags = ["#القرآن_الكريم", "#تلاوة", "#Quran", "#Shorts"]
+    try:
+        r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{env('GEMINI_MODEL','gemini-flash-latest')}:generateContent",
+            headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"]}, timeout=60,
+            json={"contents": [{"parts": [{"text": f"Return only 6 respectful YouTube hashtags, Arabic and English, for a Quran recitation of Surah {surah}."}]}]})
+        r.raise_for_status()
+        tags += re.findall(r"#\w+", r.json()["candidates"][0]["content"]["parts"][0]["text"])
+    except Exception as e:
+        print("Gemini failed, using defaults:", type(e).__name__)
+    return list(dict.fromkeys(tags))[:10]
+
+def upload(path, title, description):
+    from google.oauth2.credentials import Credentials
+    from googleapiclient.discovery import build
+    from googleapiclient.http import MediaFileUpload
+    creds = Credentials(None, refresh_token=os.environ["YT_REFRESH_TOKEN"], client_id=os.environ["YT_CLIENT_ID"],
+        client_secret=os.environ["YT_CLIENT_SECRET"], token_uri="https://oauth2.googleapis.com/token")
+    body = {"snippet": {"title": title[:100], "description": description, "categoryId": "22"},
+            "status": {"privacyStatus": env("PRIVACY", "private"), "selfDeclaredMadeForKids": False}}
+    req = build("youtube", "v3", credentials=creds).videos().insert(part="snippet,status", body=body,
+        media_body=MediaFileUpload(str(path), mimetype="video/mp4", resumable=True))
+    response = None
+    while response is None: _, response = req.next_chunk(num_retries=5)
+    return response["id"]
+
+def chapter_info(ch, h):
+    """Verse durations (seconds) and ruku numbers of a chapter."""
+    audio = get(f"{QF}/chapter_recitations/{env('RECITER_ID','7')}/{ch}", headers=h, params={"segments": "true"}).json()["audio_file"]
+    durations = {int(t["verse_key"].split(":")[1]): (t["timestamp_to"]-t["timestamp_from"])/1000 for t in audio["timestamps"]}
+    rukus, page = {}, 1
+    while page:
+        j = get(f"{QF}/verses/by_chapter/{ch}", headers=h, params={"per_page": 50, "page": page}).json()
+        rukus.update({v["verse_number"]: v.get("ruku_number") for v in j["verses"]})
+        page = j["pagination"]["next_page"]
+    if set(rukus) - set(durations): raise RuntimeError(f"Chapter {ch}: audio timings are incomplete")
+    return durations, rukus
+
+def queue(kind, state, h):
+    if kind == "short":
+        curated = json.loads(Path("passages.json").read_text())
+        for p in curated:
+            pid = "{chapter}:{from}-{to}".format(**p)
+            if pid not in state: yield pid, p
+        # then the rest of the Quran in order, skipping the curated verses
+        for ch in range(state.get("short_chapter", 1), 115):
+            state["short_chapter"] = ch
+            covered = {n for p in curated if p["chapter"] == ch for n in range(p["from"], p["to"]+1)}
+            durations, rukus = chapter_info(ch, h)
+            if len(covered) == len(durations): continue
+            for a, b in chunks(durations, rukus, covered):
+                pid = f"{ch}:{a}-{b}"
+                if pid not in state: yield pid, {"chapter": ch, "from": a, "to": b}
+    else:
+        for ch in LONG:
+            if f"video:{ch}" not in state:
+                n = get(f"{QF}/chapters/{ch}", headers=h).json()["chapter"]["verses_count"]
+                yield f"video:{ch}", {"chapter": ch, "from": 1, "to": n}
+        for ch in range(state.get("video_chapter", 1), 115):
+            if ch in LONG: continue
+            state["video_chapter"] = ch
+            durations, rukus = chapter_info(ch, h)
+            if sum(durations.values()) <= 180: continue  # already covered by Shorts
+            parts = chunks(durations, rukus, target=900, limit=1500)
+            for a, b in parts:
+                pid = f"video:{ch}:{a}-{b}"
+                if pid not in state:
+                    yield pid, {"chapter": ch, "from": a, "to": b, "part": len(parts) > 1}
+
+def main():
+    global W, H
+    mode, kind = env("MODE", "preview"), env("KIND", "short")
+    if mode == "candidates": return candidates()
+    if kind == "video": W, H = 1920, 1080
+    state_file = Path("state.json")
+    state = json.loads(state_file.read_text()) if state_file.exists() else {}
+    h = qf_headers()
+    for pid, p in queue(kind, state, h):
+        surah, verses, times, url = fetch(p, h)
+        start = times[f"{p['chapter']}:{p['from']}"]["timestamp_from"]
+        duration = (times[f"{p['chapter']}:{p['to']}"]["timestamp_to"] - start)/1000
+        try:
+            if kind == "short" and duration > 180: raise TimingError(f"{duration}s is too long for a Short")
+            events = timeline(verses, times, start)
+        except TimingError as e:
+            telegram(f"Skipped {pid}: {e}")
+            state[pid] = "skipped"
+            state_file.write_text(json.dumps(state, indent=1))
+            continue
+        break
+    else:
+        return telegram(f"No {kind} items left. Add more to the list")
+    check_font([w for ws in verses.values() for w in ws] + [surah])
+    OUT.mkdir(exist_ok=True)
+    (OUT/"full.mp3").write_bytes(get(url).content)
+    ff("-i", OUT/"full.mp3", "-ss", start/1000, "-t", duration, OUT/"audio.wav")
+    video = render(surah, events, backgrounds(), OUT/"audio.wav", duration)
+    if mode != "publish":
+        if video.stat().st_size < 49_000_000: return telegram(f"Preview {pid} (not uploaded)", video)
+        return telegram(f"Preview {pid} is large: download it from the Actions run artifacts")
+    if kind == "short": title = f"سورة {surah} | الآيات {p['from']}-{p['to']} #Shorts"
+    else: title = f"سورة {surah} كاملة | مشاري العفاسي" if env("RECITER_ID", "7") == "7" else f"سورة {surah} كاملة"
+    if p.get("part"): title = f"سورة {surah} | الآيات {p['from']}-{p['to']}"
+    vid = upload(video, title, f"{title}\nReciter audio and text: Quran Foundation\n\n{' '.join(hashtags(surah))}")
+    state[pid] = vid
+    state_file.write_text(json.dumps(state, indent=1))
+    telegram(f"Uploaded ({env('PRIVACY','private')}): https://youtu.be/{vid}")
+
+if __name__ == "__main__":
+    try: main()
+    except Exception as e:
+        traceback.print_exc()
+        msg = str(e)
+        for k, v in os.environ.items():
+            if v and any(s in k for s in ("KEY","TOKEN","SECRET")): msg = msg.replace(v, "***")
+        telegram(f"Failed: {type(e).__name__}: {msg[:500]}")
+        sys.exit(1)
