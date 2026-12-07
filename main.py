@@ -141,16 +141,35 @@ def background_loop(clips):
 def pixabay(**params):
     return get("https://pixabay.com/api/videos/", params={"key": os.environ["PIXABAY_API_KEY"], **params}).json()["hits"]
 
+TOPICS = ["mountains", "clouds sky", "forest", "waterfall", "galaxy stars", "space nebula", "desert dunes", "snow mountains", "river nature"]
+SCENERY = {"mountain","mountains","clouds","sky","forest","trees","waterfall","river","galaxy","stars","space","nebula","universe","desert","dunes","snow","nature","landscape"}
+UNSAFE = BLOCKED | {"human","female","male","lady","boy","kid","baby","face","hiker","tourist","travel","camping","surf","surfer","swimming","swimsuit","sexy","fashion","wedding","love","family","friends","astronaut","dancer","music","church","statue"}
+
+def safe(hit):
+    tags = set(re.findall(r"\w+", hit["tags"].lower()))
+    return bool(tags & SCENERY) and not tags & UNSAFE and hit.get("type", "film") == "film"
+
+def automatic_hits():
+    found = {}
+    for topic in random.sample(TOPICS, 4):
+        hits = [h for h in pixabay(q=topic, safesearch="true", video_type="film", per_page=50) if safe(h)]
+        for h in random.sample(hits, min(3, len(hits))): found[h["id"]] = h
+    return list(found.values())
+
 def backgrounds():
     ids = [i.strip() for i in env("BG_IDS").split(",") if i.strip()]
-    if not ids: raise RuntimeError("Set the BG_IDS variable with reviewed Pixabay video IDs")
+    if ids: hits = [pixabay(id=i)[0] for i in random.sample(ids, min(len(ids), 8))]
+    else: hits = automatic_hits()
+    if not hits: raise RuntimeError("Pixabay returned no suitable backgrounds")
+    random.shuffle(hits)
     OUT.mkdir(exist_ok=True)
     files = []
-    for i in random.sample(ids, min(len(ids), 8)):
-        v = pixabay(id=i)[0]["videos"]
-        path = OUT/f"bg{i}.mp4"
+    for hit in hits[:8]:
+        v = hit["videos"]
+        path = OUT/f"bg{hit['id']}.mp4"
         path.write_bytes(get((v.get("large") or {}).get("url") or v["medium"]["url"]).content)
         files.append(path)
+    print("Backgrounds:", [h["pageURL"] for h in hits[:8]])
     return files
 
 def candidates():
