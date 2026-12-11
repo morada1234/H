@@ -11,10 +11,10 @@ on:
         options: [preview, candidates, publish]
         default: preview
   schedule:
-    - cron: "17 6 * * *"
-    - cron: "17 12 * * *"
-    - cron: "17 18 * * *"
-    - cron: "47 14 * * *"
+    - cron: "23 5 * * *"
+    - cron: "37 11 * * *"
+    - cron: "13 17 * * *"
+    - cron: "41 15 * * *"
 permissions:
   contents: write
 concurrency:
@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   run:
-    if: github.event_name == 'workflow_dispatch' || vars.AUTO_PUBLISH == 'true'
+    if: github.event_name == 'workflow_dispatch' || vars.AUTO_PUBLISH != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
@@ -37,7 +37,7 @@ jobs:
       - run: python main.py
         env:
           MODE: ${{ inputs.mode || 'publish' }}
-          KIND: ${{ inputs.kind || (github.event.schedule == '47 14 * * *' && 'video' || 'short') }}
+          KIND: ${{ inputs.kind || (github.event.schedule == '41 15 * * *' && 'video' || 'short') }}
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
