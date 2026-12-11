@@ -78,9 +78,10 @@ def check_font(texts):
     bad = {hex(ord(c)) for t in texts for c in t if not c.isspace() and ord(c) not in cmap}
     if bad: raise RuntimeError(f"Font is missing characters: {bad}")
 
-def frame(path, surah, words, active, key):
+def layer(surah, words, active, key):
+    """Transparent image with the verse text, the surah name and the verse number."""
     if not features.check("raqm"): raise RuntimeError("Pillow has no Arabic shaping (raqm)")
-    img = Image.new("RGBA", (W, H), (0, 0, 0, 70))
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     big, small = ImageFont.truetype(FONT, 82), ImageFont.truetype(FONT, 46)
     ar = dict(direction="rtl", language="ar")
@@ -91,7 +92,7 @@ def frame(path, surah, words, active, key):
             lines.append(line); line = []
         line.append(i)
     lines.append(line)
-    y = H//2 - len(lines)*95  # centered block
+    y = H//2 - len(lines)*95
     for line in lines:
         x = (W + width([words[i] for i in line]))/2
         for i in line:
@@ -102,16 +103,38 @@ def frame(path, surah, words, active, key):
     num = key.split(":")[1].translate(str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩"))
     d.text((W/2, H*0.16), f"سورة {surah}", font=small, anchor="ms", fill="white", **ar)
     d.text((W/2, H*0.80), f"الآية {num}", font=small, anchor="ms", fill="white", **ar)
+    return img
+
+def frame(path, layers):
+    """layers: [(image, opacity)] drawn over a light dimming veil."""
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 70))
+    for im, a in layers:
+        if a < 1: im = im.copy(); im.putalpha(im.getchannel("A").point(lambda v: int(v*a)))
+        img = Image.alpha_composite(img, im)
     img.save(path)
 
 def render(surah, events, clips, audio, duration):
     OUT.mkdir(exist_ok=True)
-    listing = []
+    listing, TRANS, STEPS = [], 0.24, 6
+    def add(path, seconds): listing.extend([f"file '{path.name}'", f"duration {max(seconds, 0.034):.3f}"])
+    cache = {}
+    def get_layer(n, act):
+        if (n, act) not in cache:
+            cache.clear(); cache[(n, act)] = layer(surah, events[n][1], act, events[n][3])
+        return cache[(n, act)]
     for n, (start, words, active, key) in enumerate(events):
         end = events[n+1][0] if n+1 < len(events) else duration*1000
-        frame(OUT/f"t{n}.png", surah, words, active, key)
-        listing += [f"file 't{n}.png'", f"duration {max(end-start, 40)/1000:.3f}"]
-    listing.append(f"file 't{len(events)-1}.png'")
+        dur = (end-start)/1000
+        change = n+1 < len(events) and events[n+1][1] != words
+        fade = TRANS if change and dur >= 0.6 else 0
+        path = OUT/f"t{n}.png"
+        frame(path, [(get_layer(n, active), 1)]); add(path, dur-fade)
+        for k in range(1, STEPS):  # fade out, then fade in the next group of words
+            if not fade: break
+            a = k/STEPS; p = OUT/f"t{n}_{k}.png"
+            frame(p, [(layer(surah, words, active, key), max(0, 1-2*a)), (layer(surah, events[n+1][1], -1, events[n+1][3]), max(0, 2*a-1))])
+            add(p, fade/(STEPS-1))
+    listing.append(f"file '{path.name}'")
     (OUT/"text.txt").write_text("\n".join(listing))
     loop = background_loop(clips)
     final = OUT/"video.mp4"
@@ -196,7 +219,7 @@ def upload(path, title, description):
     creds = Credentials(None, refresh_token=os.environ["YT_REFRESH_TOKEN"], client_id=os.environ["YT_CLIENT_ID"],
         client_secret=os.environ["YT_CLIENT_SECRET"], token_uri="https://oauth2.googleapis.com/token")
     body = {"snippet": {"title": title[:100], "description": description, "categoryId": "22"},
-            "status": {"privacyStatus": env("PRIVACY", "private"), "selfDeclaredMadeForKids": False}}
+            "status": {"privacyStatus": env("PRIVACY", "public"), "selfDeclaredMadeForKids": False}}
     req = build("youtube", "v3", credentials=creds).videos().insert(part="snippet,status", body=body,
         media_body=MediaFileUpload(str(path), mimetype="video/mp4", resumable=True))
     response = None
@@ -272,7 +295,7 @@ def main():
     check_font([w for ws in verses.values() for w in ws] + [surah])
     OUT.mkdir(exist_ok=True)
     (OUT/"full.mp3").write_bytes(get(url).content)
-    ff("-i", OUT/"full.mp3", "-ss", start/1000, "-t", duration, OUT/"audio.wav")
+    ff("-i", OUT/"full.mp3", "-ss", start/1000, "-t", duration, "-af", f"afade=t=in:d=0.04,afade=t=out:st={duration-0.15:.3f}:d=0.15", OUT/"audio.wav")
     video = render(surah, events, backgrounds(), OUT/"audio.wav", duration)
     if mode != "publish":
         if video.stat().st_size < 49_000_000: return telegram(f"Preview {pid} (not uploaded)", video)
@@ -283,7 +306,7 @@ def main():
     vid = upload(video, title, f"{title}\nReciter audio and text: Quran Foundation\n\n{' '.join(hashtags(surah))}")
     state[pid] = vid
     state_file.write_text(json.dumps(state, indent=1))
-    telegram(f"Uploaded ({env('PRIVACY','private')}): https://youtu.be/{vid}")
+    telegram(f"Uploaded ({env('PRIVACY','public')}): https://youtu.be/{vid}")
 
 if __name__ == "__main__":
     try: main()
