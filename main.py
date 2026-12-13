@@ -19,6 +19,32 @@ def get(url, **kw):
 def ff(*args):
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", *map(str, args)], check=True)
 
+def download(url, path, tries=3):
+    """Streams a file and checks it is complete."""
+    for i in range(tries):
+        try:
+            with requests.get(url, stream=True, timeout=120) as r:
+                r.raise_for_status()
+                expected = int(r.headers.get("content-length", 0))
+                with open(path, "wb") as f:
+                    for chunk in r.iter_content(1 << 20): f.write(chunk)
+            if not expected or Path(path).stat().st_size == expected: return
+            print("Incomplete download, retrying")
+        except requests.RequestException as e:
+            print("Download failed:", type(e).__name__)
+    raise RuntimeError("Could not download the full audio file")
+
+def probe(path, *args):
+    return subprocess.run(["ffprobe", "-v", "error", *args, "-of", "csv=p=0", str(path)], capture_output=True, text=True).stdout.strip()
+
+def check_audio(path, expected):
+    """Never publish a video whose sound is missing, short or silent."""
+    got = float(probe(path, "-select_streams", "a:0", "-show_entries", "stream=duration") or 0)
+    if got < expected - 1: raise RuntimeError(f"Audio is {got:.0f}s but {expected:.0f}s were expected")
+    out = subprocess.run(["ffmpeg", "-i", str(path), "-af", "volumedetect", "-f", "null", "-"], capture_output=True, text=True).stderr
+    m = re.search(r"mean_volume: (-?[\d.]+) dB", out)
+    if not m or float(m.group(1)) < -55: raise RuntimeError("Audio is silent")
+
 def telegram(text, video=None):
     token, chat = env("TELEGRAM_BOT_TOKEN"), env("TELEGRAM_CHAT_ID")
     if not (token and chat): return
@@ -294,9 +320,23 @@ def main():
         return telegram(f"No {kind} items left. Add more to the list")
     check_font([w for ws in verses.values() for w in ws] + [surah])
     OUT.mkdir(exist_ok=True)
-    (OUT/"full.mp3").write_bytes(get(url).content)
-    ff("-i", OUT/"full.mp3", "-ss", start/1000, "-t", duration, "-af", f"afade=t=in:d=0.04,afade=t=out:st={duration-0.15:.3f}:d=0.15", OUT/"audio.wav")
+    download(url, OUT/"full.mp3")
+    full = float(probe(OUT/"full.mp3", "-show_entries", "format=duration") or 0)
+    print(f"{pid}: file {full:.0f}s, cut from {start/1000:.0f}s for {duration:.0f}s")
+    if start/1000 + duration > full + 1:
+        raise RuntimeError(f"{pid}: timings reach {start/1000+duration:.0f}s but the audio file lasts {full:.0f}s")
+    fade = f"afade=t=in:d=0.04,afade=t=out:st={duration-0.15:.3f}:d=0.15"
+    for seek in (["-i", OUT/"full.mp3", "-ss", start/1000], ["-ss", start/1000, "-i", OUT/"full.mp3"]):
+        ff(*seek, "-t", duration, OUT/"cut.wav")       # cut first, then fade the clean clip
+        ff("-i", OUT/"cut.wav", "-af", fade, OUT/"audio.wav")
+        try: check_audio(OUT/"audio.wav", duration); break
+        except RuntimeError as e: print("Audio check failed:", e)
+    else:
+        raise RuntimeError(f"{pid}: audio is silent or short (file {full:.0f}s, start {start/1000:.0f}s)")
     video = render(surah, events, backgrounds(), OUT/"audio.wav", duration)
+    if not probe(video, "-select_streams", "a", "-show_entries", "stream=codec_type"):
+        raise RuntimeError("The rendered video has no audio track")
+    check_audio(video, duration)
     if mode != "publish":
         if video.stat().st_size < 49_000_000: return telegram(f"Preview {pid} (not uploaded)", video)
         return telegram(f"Preview {pid} is large: download it from the Actions run artifacts")
