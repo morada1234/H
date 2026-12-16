@@ -10,6 +10,7 @@ W, H, FPS, CLIP, FADE = 1080, 1920, 30, 8, 1
 OUT, FONT = Path("out"), env("FONT_PATH", "fonts/AmiriQuran-Regular.ttf")
 QF = "https://apis.quran.foundation/content/api/v4"
 LONG = [67,36,55,56,32,44,50,75,76,78,19,20,31,35,51,52,53,54,57,68,69,70,71,72,73,74,18,25,12,14]
+SHORT_MAX = float(env("SHORT_MAX", "58"))  # seconds; keeps Shorts under one minute
 class TimingError(RuntimeError): pass
 BLOCKED = {"woman","women","girl","man","men","people","person","bikini","model","beach","swim","dance","couple","child","portrait","yoga","body"}
 
@@ -268,15 +269,19 @@ def queue(kind, state, h):
     if kind == "short":
         curated = json.loads(Path("passages.json").read_text())
         for p in curated:
-            pid = "{chapter}:{from}-{to}".format(**p)
-            if pid not in state: yield pid, p
+            if "{chapter}:{from}-{to}".format(**p) in state: continue
+            durations, rukus = chapter_info(p["chapter"], h)
+            part = range(p["from"], p["to"]+1)
+            for a, b in chunks({n: durations[n] for n in part if n in durations}, rukus, target=SHORT_MAX/2, limit=SHORT_MAX):
+                pid = f"{p['chapter']}:{a}-{b}"
+                if pid not in state: yield pid, {"chapter": p["chapter"], "from": a, "to": b}
         # then the rest of the Quran in order, skipping the curated verses
         for ch in range(state.get("short_chapter", 1), 115):
             state["short_chapter"] = ch
             covered = {n for p in curated if p["chapter"] == ch for n in range(p["from"], p["to"]+1)}
             durations, rukus = chapter_info(ch, h)
             if len(covered) == len(durations): continue
-            for a, b in chunks(durations, rukus, covered):
+            for a, b in chunks(durations, rukus, covered, target=SHORT_MAX/2, limit=SHORT_MAX):
                 pid = f"{ch}:{a}-{b}"
                 if pid not in state: yield pid, {"chapter": ch, "from": a, "to": b}
     else:
@@ -308,7 +313,7 @@ def main():
         start = times[f"{p['chapter']}:{p['from']}"]["timestamp_from"]
         duration = (times[f"{p['chapter']}:{p['to']}"]["timestamp_to"] - start)/1000
         try:
-            if kind == "short" and duration > 180: raise TimingError(f"{duration}s is too long for a Short")
+            if kind == "short" and duration > SHORT_MAX: raise TimingError(f"{duration:.0f}s is longer than {SHORT_MAX:.0f}s")
             events = timeline(verses, times, start)
         except TimingError as e:
             telegram(f"Skipped {pid}: {e}")
